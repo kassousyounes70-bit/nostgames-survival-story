@@ -1,0 +1,155 @@
+name: Extract MDZ+ Unity Texts and Fonts
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag containing data.unity3d (leave empty to auto-pick latest release or repo files)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Obtain data.unity3d (from repo, split parts/zips, or GitHub Release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -f "data.unity3d" ]; then
+            echo "Found data.unity3d directly in repo."
+          elif ls data_part*.zip 1>/dev/null 2>&1; then
+            echo "Unzipping and merging data_part*.zip..."
+            for z in data_part*.zip; do
+              unzip -o "$z"
+            done
+            cat data.unity3d.part1 data.unity3d.part2 > data.unity3d
+          elif ls data.unity3d.part* 1>/dev/null 2>&1; then
+            echo "Merging split parts into data.unity3d..."
+            cat data.unity3d.part1 data.unity3d.part2 > data.unity3d
+          else
+            echo "Downloading data.unity3d from GitHub Release..."
+            if [ -n "$TAG" ]; then
+              gh release download "$TAG" --pattern "data.unity3d" --clobber
+            else
+              gh release download --pattern "data.unity3d" --clobber
+            fi
+          fi
+          ls -lh data.unity3d
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install UnityPy and helpers
+        run: |
+          pip install --upgrade pip
+          pip install UnityPy lz4 fonttools
+
+      - name: Extract TextAssets, Fonts, and strings from data.unity3d
+        run: |
+          python3 - << 'EOF'
+          import os, json, zipfile
+          import UnityPy
+
+          os.makedirs("extracted/textassets", exist_ok=True)
+          os.makedirs("extracted/fonts", exist_ok=True)
+
+          target = "data.unity3d"
+          if not os.path.exists(target):
+              raise FileNotFoundError("data.unity3d not found!")
+
+          print(f"Loading: {target}")
+          env = UnityPy.load(target)
+
+          summary = {
+              "textassets": [],
+              "fonts": [],
+              "tmp_fonts": [],
+              "other_counts": {}
+          }
+
+          for obj in env.objects:
+              t = obj.type.name
+              summary["other_counts"][t] = summary["other_counts"].get(t, 0) + 1
+
+              try:
+                  if t == "TextAsset":
+                      data = obj.read()
+                      name = data.m_Name or f"unnamed_{obj.path_id}"
+                      raw = data.m_Script
+                      if isinstance(raw, str):
+                          raw_bytes = raw.encode("utf-8", errors="replace")
+                      else:
+                          raw_bytes = bytes(raw)
+                      out_name = f"{obj.path_id}__{name}".replace("/", "_").replace("\\", "_")
+                      out_path = os.path.join("extracted/textassets", out_name)
+                      with open(out_path, "wb") as f:
+                          f.write(raw_bytes)
+                      summary["textassets"].append({
+                          "path_id": obj.path_id,
+                          "name": name,
+                          "file": out_name,
+                          "size": len(raw_bytes),
+                          "preview": raw_bytes[:160].decode("utf-8", errors="replace")
+                      })
+
+                  elif t == "Font":
+                      data = obj.read()
+                      name = data.m_Name or f"font_{obj.path_id}"
+                      font_bytes = getattr(data, "m_FontData", None)
+                      saved_file = None
+                      if font_bytes:
+                          raw_font = bytes(font_bytes)
+                          ext = ".otf" if raw_font[:4] == b"OTTO" else ".ttf"
+                          saved_file = f"{obj.path_id}__{name}{ext}".replace("/", "_")
+                          with open(os.path.join("extracted/fonts", saved_file), "wb") as f:
+                              f.write(raw_font)
+                      summary["fonts"].append({
+                          "path_id": obj.path_id,
+                          "name": name,
+                          "file": saved_file,
+                          "size": len(font_bytes) if font_bytes else 0
+                      })
+
+                  elif t == "MonoBehaviour":
+                      raw = obj.read_typetree()
+                      m_name = raw.get("m_Name", "")
+                      if "TMP" in m_name or "Font" in m_name or "SDF" in m_name or "lang" in m_name.lower() or "text" in m_name.lower():
+                          summary["tmp_fonts"].append({
+                              "path_id": obj.path_id,
+                              "name": m_name,
+                              "keys": list(raw.keys())[:25]
+                          })
+              except Exception as e:
+                  print(f"Skip {t} #{obj.path_id}: {e}")
+
+          with open("extracted/summary.json", "w", encoding="utf-8") as f:
+              json.dump(summary, f, ensure_ascii=False, indent=2)
+
+          print("Summary:")
+          print(f"  TextAssets extracted: {len(summary['textassets'])}")
+          print(f"  Fonts extracted: {len(summary['fonts'])}")
+          print(f"  Relevant MonoBehaviours: {len(summary['tmp_fonts'])}")
+
+          with zipfile.ZipFile("mdz_extracted.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk("extracted"):
+                  for fn in files:
+                      fp = os.path.join(root, fn)
+                      zf.write(fp, os.path.relpath(fp, "extracted"))
+          print("Created mdz_extracted.zip")
+          EOF
+
+      - name: Upload extracted texts & fonts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdz_extracted
+          path: mdz_extracted.zip
